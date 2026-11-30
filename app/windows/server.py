@@ -191,6 +191,7 @@ DEFAULTS = {
     "ollama_app": "",           # default: %LOCALAPPDATA%\Programs\Ollama\ollama app.exe
     "ask_model": "qwen35-4b-abliterated",
     "ask_num_ctx": 16384,
+    "ask_think": False,         # true lets a reasoning model think first (slower); null leaves it to the model
     "ask_passages": 4,
 }
 
@@ -397,6 +398,8 @@ class Kiwix:
                                 "title": b.get("title") or "", "book": b.get("name") or "", "mb": size_mb(full)})
             except (ET.ParseError, OSError):
                 pass
+            else:
+                return out          # library.xml decides what the reader serves
         for d in list(self.cfg["library_dirs"]) + [os.path.join(self.cfg.content, "library")]:
             for z in files_with_ext(d, "zim"):
                 if os.path.normcase(os.path.abspath(z)) in seen:
@@ -610,9 +613,12 @@ class Ollama:
             time.sleep(0.5)
         return False, "Ollama did not start within %d seconds." % wait
 
-    def chat_stream(self, messages):
-        body = json.dumps({"model": self.cfg["ask_model"], "messages": messages, "stream": True,
-                           "options": {"num_ctx": int(self.cfg["ask_num_ctx"])}}).encode()
+    def chat_stream(self, messages, on_thinking=lambda: None):
+        req_body = {"model": self.cfg["ask_model"], "messages": messages, "stream": True,
+                    "options": {"num_ctx": int(self.cfg["ask_num_ctx"])}}
+        if self.cfg["ask_think"] is not None:
+            req_body["think"] = bool(self.cfg["ask_think"])     # off by default: a direct answer comes much sooner
+        body = json.dumps(req_body).encode()
         req = urllib.request.Request(self.base + "/api/chat", data=body, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=600) as r:
             for line in r:
@@ -622,7 +628,10 @@ class Ollama:
                 o = json.loads(line)
                 if o.get("error"):
                     raise RuntimeError(o["error"])
-                piece = (o.get("message") or {}).get("content") or ""
+                msg = o.get("message") or {}
+                if msg.get("thinking"):
+                    on_thinking()
+                piece = msg.get("content") or ""
                 if piece:
                     yield piece
                 if o.get("done"):
@@ -746,6 +755,7 @@ class App:
         self.ollama = Ollama(cfg)
         self.setup = SetupJob(cfg)
         self.fake_client_ip = None       # tests only: pretend requests come from this address
+        self._learn, self._learn_lock = None, threading.Lock()
 
     # ----- content: where a URL path lives on disk -----
     def plan_dirs(self):
@@ -780,6 +790,52 @@ class App:
             if c and os.path.isfile(c):
                 return c
         return None
+
+    def learn_index(self, which):
+        """/learn/catalog.json and /learn/search-index.json when no built copy exists. The Mac build makes them
+        with tools/library/build_index.py, which needs a Swift PDF tool for the PDF pages. Here the same code
+        indexes the converted manuals in content/library (and PDF pages already extracted), with no Swift."""
+        lib = os.path.join(REPO, "content", "library")
+        stamp = []
+        for d, _, files in os.walk(lib):
+            for f in files:
+                if f.endswith((".md", ".json")) and f not in ("catalog.json", "search-index.json"):
+                    try:
+                        stamp.append(os.path.getmtime(os.path.join(d, f)))
+                    except OSError:
+                        pass
+        key = (len(stamp), max(stamp) if stamp else 0)
+        with self._learn_lock:
+            if self._learn and self._learn[0] == key:
+                return self._learn[1][which]
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("fieldbook_build_index", os.path.join(TOOLS, "library", "build_index.py"))
+            bi = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bi)
+            with open(os.path.join(lib, "pdf-catalog.json"), encoding="utf-8") as f:
+                pdf_catalog = json.load(f)
+            entries, sections = [], []
+            for e in pdf_catalog:
+                e = dict(e)
+                index = os.path.join(lib, e["slug"], "index.md")
+                e["md"] = os.path.isfile(index)
+                if e["md"]:
+                    with open(index, encoding="utf-8") as f:
+                        meta, body = bi.split_front_matter(f.read())
+                    try:
+                        pages = int(meta["pages"]) if meta.get("pages") is not None else None
+                    except ValueError:
+                        pages = None
+                    pages = pages if pages is not None else bi.max_page(body)
+                    if pages is not None:
+                        e["pages"] = pages
+                    sections += bi.section_entries(e["slug"], meta.get("title") or e.get("title") or e["slug"], body)
+                entries.append(e)
+            pages = [p for e in entries if e.get("pdf") for p in bi.page_entries(e, bi.PAGE_CUT)]
+            out = {"catalog.json": json.dumps(entries, ensure_ascii=False).encode("utf-8"),
+                   "search-index.json": json.dumps(sections + pages, ensure_ascii=False).encode("utf-8")}
+            self._learn = (key, out)
+            return out[which]
 
     def manifest(self):
         c = self.cfg.content
@@ -979,7 +1035,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_file(os.path.join(self.app.cfg.data_dir, "media", name))
         if path == "/hub/index.html":
             return self.send_shell()
-        return self.send_file(self.app.resolve(path))
+        f = self.app.resolve(path)
+        if not f and path in ("/learn/catalog.json", "/learn/search-index.json"):
+            try:
+                return self.send(200, self.app.learn_index(path[7:]), "application/json")
+            except (OSError, ValueError, KeyError, ImportError) as e:
+                return self.send(404, "The library index could not be built: %s" % e)
+        return self.send_file(f)
 
     # ----- files with Range (Server.swift) -----
     def send_file(self, f):
@@ -1193,13 +1255,23 @@ class Handler(BaseHTTPRequestHandler):
                 st = app.kiwix.start()
             if st["state"] == "running":
                 words = ask_keywords(q)
-                hits = []
-                try:
-                    hits = app.kiwix.search(" ".join(words[:8]), limit=int(app.cfg["ask_passages"]) * 2)
-                    if not hits and len(words) > 1:
-                        hits = app.kiwix.search(q, limit=int(app.cfg["ask_passages"]) * 2)
-                except Exception:
-                    hits = []
+                want = int(app.cfg["ask_passages"]) * 2
+                # Kiwix matches every word, so a long question often finds nothing. Widen step by step:
+                # all key words, then the two longest, then each of the three longest on its own.
+                longest = sorted(words, key=len, reverse=True)
+                tries = [" ".join(words[:8]), " ".join(longest[:2])] + longest[:3]
+                hits, seen_paths = [], set()
+                for t in dict.fromkeys(x for x in tries if x):
+                    if len(hits) >= want:
+                        break
+                    try:
+                        found = app.kiwix.search(t, limit=want)
+                    except Exception:
+                        found = []
+                    for h in found:
+                        if h["path"] not in seen_paths:
+                            seen_paths.add(h["path"])
+                            hits.append(h)
                 for h in hits:
                     if len(passages) >= int(app.cfg["ask_passages"]):
                         break
@@ -1223,8 +1295,14 @@ class Handler(BaseHTTPRequestHandler):
             emit(type="status", text="Thinking…")
             user = ("Question: %s\n\nLibrary passages:\n\n%s" % (q, "\n\n".join(passages))) if passages else \
                    ("Question: %s\n\n(No library passages were found for this question.)" % q)
+            last = [0.0]
+
+            def thinking():
+                if time.time() - last[0] > 2:
+                    last[0] = time.time()
+                    emit(type="status", text="The model is thinking it through…")
             try:
-                for piece in app.ollama.chat_stream([{"role": "system", "content": ASK_SYSTEM}, {"role": "user", "content": user}]):
+                for piece in app.ollama.chat_stream([{"role": "system", "content": ASK_SYSTEM}, {"role": "user", "content": user}], thinking):
                     emit(type="token", text=piece)
             except ConnectionAbortedError:
                 raise

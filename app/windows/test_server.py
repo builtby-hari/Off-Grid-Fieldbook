@@ -205,6 +205,19 @@ class TestScreens(Base):
             code, _, _ = self.req("GET", p)
             self.assertEqual(code, 404, p)
 
+    def test_learn_index_built_without_swift(self):
+        code, _, body = self.req("GET", "/learn/catalog.json")
+        self.assertEqual(code, 200)
+        cat = json.loads(body)
+        rpo = next(e for e in cat if e["slug"] == "ready-power-outage")
+        self.assertTrue(rpo["md"])
+        code, _, body = self.req("GET", "/learn/search-index.json")
+        self.assertEqual(code, 200)
+        self.assertTrue(any(x["s"] == "ready-power-outage" for x in json.loads(body)))
+        code, _, body = self.req("GET", "/learn/ready-power-outage/index.md")
+        self.assertEqual(code, 200)
+        self.assertGreater(len(body), 200)
+
     def test_manifest_shape(self):
         code, _, body = self.req("GET", "/api/manifest")
         self.assertEqual(code, 200)
@@ -576,7 +589,8 @@ class TestAsk(Base):
     def setUp(self):
         super().setUp()
         FakeOllama.requests = []
-        exe = self.write("lib/kiwix-tools/kiwix-serve.exe", b"MZ")
+        FakeKiwix.seen = []
+        exe =self.write("lib/kiwix-tools/kiwix-serve.exe", b"MZ")
         self.write("lib/zim/fieldbook_test.zim", b"ZIM")
         xml = self.write("lib/library.xml", '<library><book id="1" path="zim/fieldbook_test.zim" title="Test Library"/></library>')
         app_exe = self.write("ollama/ollama app.exe", b"MZ")
@@ -614,6 +628,9 @@ class TestAsk(Base):
         self.assertEqual(sent["model"], "test-model")
         self.assertTrue(sent["stream"])
         self.assertEqual(sent["options"]["num_ctx"], 16384)
+        self.assertIs(sent["think"], False)
+        searched = [p for p in FakeKiwix.seen if p.startswith("/search?")]
+        self.assertTrue(searched and "pattern=make+water+safe+drink" in searched[0], searched)
         user = sent["messages"][-1]["content"]
         self.assertIn("rolling boil", user)
         self.assertIn("[2] Bleach", user)

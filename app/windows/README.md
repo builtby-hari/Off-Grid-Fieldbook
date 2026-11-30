@@ -28,11 +28,12 @@ Everything you save lives in `%LOCALAPPDATA%\OffGridFieldbook\` (or the folder i
 | `library_dirs` | `<root>\zim` |
 | `pack_roots`, `maps_dirs`, `packs_home` | `<root>\maps` (and `<root>\maps\packs`) |
 
-Other settings: `kiwix_url` (default `http://127.0.0.1:8090/`), `plans_dirs` (your plan pages), `ollama_url`, `ollama_app`, `ask_model`, `ask_num_ctx`, `ask_passages`.
+Other settings: `kiwix_url` (default `http://127.0.0.1:8090/`), `plans_dirs` (your plan pages), `ollama_url`, `ollama_app`, `ask_model`, `ask_num_ctx`, `ask_passages`, `ask_think` (false: the model answers straight away; true lets a reasoning model think first, which is slower).
 
 ## What works
 
 - **Home, Map, My Place, Learn, Plan, Search, Offline check, Get maps**: the unchanged screens from `app/web/`.
+- **Learn**: if there is no built `learn\catalog.json`, the server builds the catalog and search index from `content/library` with the same code as `tools/library/build_index.py` (converted manuals only; PDF page text needs the Mac's Swift tool for now).
 - **Records**: the same revision check as the Mac. A save based on an old read is refused with 409, and the screen merges and retries, so two tabs never overwrite each other. The last 40 versions are kept.
 - **Maps**: packs (`<root>\<state>\pack.json`) and loose `.pmtiles` files are served with HTTP Range, which PMTiles needs. A new pack shows up on the Map screen without a restart.
 - **Wiki library**: the `#wiki/...` route goes through `/wiki/` to `kiwix-serve`. If the reader is not running, Fieldbook starts it the first time you open Learn, the wiki or Ask (from `kiwix_serve` and `kiwix_library`), and stops it again when Fieldbook closes. If the library is still downloading, the Wiki tab says so instead of failing.
