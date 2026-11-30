@@ -187,6 +187,7 @@ DEFAULTS = {
     "maps_dirs": [],            # folders with loose .pmtiles files, overlays\ and terrain\
     "plans_dirs": [],           # folders with your plan pages (.md or .html)
     "packs_home": "",           # where Get maps downloads to (default: <data>\packs)
+    "maps_note": "",            # shown on the Map while there is no map yet, e.g. "Texas is being built now."
     "ollama_url": "http://127.0.0.1:11434",
     "ollama_app": "",           # default: %LOCALAPPDATA%\Programs\Ollama\ollama app.exe
     "ask_model": "qwen35-4b-abliterated",
@@ -200,21 +201,36 @@ class Config:
     def __init__(self, data_dir, overrides=None):
         self.data_dir = os.path.abspath(data_dir)
         self.path = os.path.join(self.data_dir, "config.json")
+        self.overrides = dict(overrides or {})
         for sub in ("", "media", "backups", "packs", "content"):
             os.makedirs(os.path.join(self.data_dir, sub), exist_ok=True)
-        saved = {}
-        if os.path.exists(self.path):
-            try:
-                with open(self.path, encoding="utf-8") as f:
-                    saved = json.load(f)
-            except (OSError, ValueError):
-                saved = {}
-        else:
+        if not os.path.exists(self.path):
             with open(self.path, "w", encoding="utf-8") as f:
                 json.dump(DEFAULTS, f, indent=2)
+        self.mtime = None
+        self.refresh()
+
+    def refresh(self):
+        """Reads config.json again if it changed since the last look (one stat per request), so a
+        changed setting such as library_root counts without restarting Fieldbook."""
+        try:
+            mt = os.path.getmtime(self.path)
+        except OSError:
+            mt = 0
+        if mt == self.mtime:
+            return
+        self.mtime = mt
+        saved = {}
+        try:
+            with open(self.path, encoding="utf-8-sig") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
         v = dict(DEFAULTS)
-        v.update({k: saved[k] for k in saved if not k.startswith("_")})
-        v.update(overrides or {})
+        v.update({k: saved[k] for k in saved if not k.startswith("_") and k in DEFAULTS})
+        v.update(self.overrides)
         if os.environ.get("OFFGRID_LIBRARY"):
             v["library_root"] = os.environ["OFFGRID_LIBRARY"]
         root = v.get("library_root") or ""
@@ -373,9 +389,18 @@ class Kiwix:
         self.proc = None
         self.lock = threading.Lock()
         self.last_error = ""
-        u = urllib.parse.urlsplit(cfg["kiwix_url"])
-        self.host, self.port = u.hostname or "127.0.0.1", u.port or 80
-        self.base = cfg["kiwix_url"].rstrip("/")
+
+    @property
+    def host(self):
+        return urllib.parse.urlsplit(self.cfg["kiwix_url"]).hostname or "127.0.0.1"
+
+    @property
+    def port(self):
+        return urllib.parse.urlsplit(self.cfg["kiwix_url"]).port or 80
+
+    @property
+    def base(self):
+        return self.cfg["kiwix_url"].rstrip("/")
 
     def running(self):
         return port_open(self.host, self.port, 0.4)
@@ -424,7 +449,9 @@ class Kiwix:
         books = self.books()
         if not exe or not os.path.isfile(exe):
             return {"state": "missing-reader", "url": "",
-                    "message": "The library reader (kiwix-serve) is not set up on this PC yet. Set library_root in config.json."}
+                    "message": ("The offline library reader is still being installed. This page will work in a few minutes."
+                                if self.cfg["library_root"] else
+                                "The offline library is not set up on this PC yet. Everything else in Fieldbook works without it.")}
         if not xml or not os.path.isfile(xml) or not books:
             part = self.partial_downloads()
             return {"state": "downloading", "url": "",
@@ -573,10 +600,11 @@ def html_to_text(s):
 class Ollama:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.base = cfg["ollama_url"].rstrip("/")
-        u = urllib.parse.urlsplit(self.base)
-        self.host, self.port = u.hostname or "127.0.0.1", u.port or 11434
         self.lock = threading.Lock()
+
+    @property
+    def base(self):
+        return self.cfg["ollama_url"].rstrip("/")
 
     def up(self):
         try:
@@ -949,6 +977,7 @@ class Handler(BaseHTTPRequestHandler):
         self.route()
 
     def route(self):
+        self.app.cfg.refresh()
         if not self.host_ok():
             return self.send(403, "refused: unknown host name")
         url = urllib.parse.urlsplit(self.path)
@@ -1034,7 +1063,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, "Not found")
             return self.send_file(os.path.join(self.app.cfg.data_dir, "media", name))
         if path == "/hub/index.html":
-            return self.send_shell()
+            return self.send_with_addon(os.path.join(WEB, "index.html"), "/win/shell.js")
+        if path == "/maps/index.html":
+            return self.send_with_addon(os.path.join(WEB, "map", "index.html"), "/win/map.js")
         f = self.app.resolve(path)
         if not f and path in ("/learn/catalog.json", "/learn/search-index.json"):
             try:
@@ -1097,13 +1128,13 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
-    def send_shell(self):
-        """The shell page, plus the Windows add-on (Ask tab, library starter) loaded after it."""
-        f = os.path.join(WEB, "index.html")
+    def send_with_addon(self, f, script):
+        """A page from app/web plus its Windows add-on, loaded after the page's own script:
+        the shell gets the Ask tab and the library starter, the Map gets the "maps on the way" state."""
         page = read_bytes(f)
         if page is None:
             return self.send(404, "Not found")
-        tag = b'<script src="/win/shell.js"></script>\n</body>'
+        tag = b'<script src="' + script.encode() + b'"></script>\n</body>'
         page = page.replace(b"</body>", tag, 1) if b"</body>" in page else page + tag
         return self.send(200, page, MIME["html"])
 
@@ -1129,7 +1160,11 @@ class Handler(BaseHTTPRequestHandler):
             page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
                     "<link rel=stylesheet href='/hub/ui.css'><title>Wiki library</title>"
                     "<body class='topo'><div class='page'><h1>Wiki library</h1><div class='card'><p>%s</p>"
-                    "<p class='muted'>Your records, maps, manuals and guides do not need it.</p></div></div>"
+                    "<p class='muted'>Your records, maps, manuals and guides do not need it. This page tries again by itself.</p></div></div>"
+                    # start the reader if it can be started; otherwise look again in 15 s (it may be installed by then)
+                    "<script>fetch('/api/kiwix/start',{method:'POST',headers:{'X-OffGrid':'1'}}).then(r=>r.json())"
+                    ".then(s=>setTimeout(()=>location.reload(),s.url?1000:15000))"
+                    ".catch(()=>setTimeout(()=>location.reload(),15000))</script>"
                     % html.escape(st["message"]))
             return self.send(503, page, MIME["html"], {"X-Library-State": st["state"]})
         target = rest if rest.startswith("/") else "/" + rest
@@ -1180,7 +1215,10 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 free = 0
             return self.send_json(200, {"python": True, "tools": os.path.isfile(job.tool()), "free": free,
-                                        "packs": pack_list(cfg), "packsDir": cfg["packs_home"], "job": job.snapshot()})
+                                        "packs": pack_list(cfg), "packsDir": cfg["packs_home"], "job": job.snapshot(),
+                                        "mapsNote": str(cfg["maps_note"] or ""),
+                                        "packRoots": [r for r in pack_roots(cfg) if r != os.path.join(cfg.data_dir, "packs")]
+                                                     + [d for d in cfg["maps_dirs"] if d not in cfg["pack_roots"]]})
         body = self.read_body()
         if m != "POST" or not trusted or not self.local_client():
             return self.send_json(403, {"error": "refused"})

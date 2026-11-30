@@ -239,6 +239,19 @@ class TestScreens(Base):
             self.assertTrue(os.path.isdir(os.path.join(self.data, sub)), sub)
         self.assertTrue(os.path.isfile(os.path.join(self.data, "config.json")))
 
+    def test_map_addon_and_status(self):
+        code, _, body = self.req("GET", "/maps/index.html")
+        self.assertEqual(code, 200)
+        self.assertIn(b'<script src="/win/map.js"></script>', body)
+        code, _, body = self.req("GET", "/maps/")
+        self.assertIn(b"/win/map.js", body)
+        code, _, body = self.req("GET", "/win/map.js")
+        self.assertEqual(code, 200)
+        self.assertIn(b"No offline maps yet", body)
+        s = json.loads(self.req("GET", "/api/setup/status")[2])
+        self.assertIn("packRoots", s)
+        self.assertEqual(s["mapsNote"], "")
+
     def test_unknown_host_name_refused(self):
         code, _, _ = self.req("GET", "/api/data/records.json", headers={"Host": "evil.example:8700"})
         self.assertEqual(code, 403)
@@ -700,6 +713,70 @@ class TestConfig(unittest.TestCase):
         self.assertTrue(p.parse_args(["-Lan"]).lan)
         self.assertTrue(p.parse_args(["--lan"]).lan)
         self.assertEqual(p.parse_args(["--port", "9000"]).port, 9000)
+
+
+class TestAutoPickup(Base):
+    """Things that show up while Fieldbook is running are found without a restart or a config edit."""
+
+    def set_config(self, **kw):
+        with open(self.cfg.path, encoding="utf-8") as f:
+            c = json.load(f)
+        c.update(kw)
+        time.sleep(0.05)
+        # PowerShell writes a byte-order mark; that must still read
+        with open(self.cfg.path, "w", encoding="utf-8-sig") as f:
+            json.dump(c, f)
+        st = os.stat(self.cfg.path)
+        os.utime(self.cfg.path, (st.st_atime, st.st_mtime + 2))
+
+    def test_library_root_set_while_running(self):
+        lib = os.path.join(self.tmp, "Library")
+        os.makedirs(lib)
+        _, _, body = self.req("GET", "/api/kiwix/status")
+        self.assertIn("not set up", json.loads(body)["message"])
+        self.set_config(library_root=lib)
+        # reader not installed yet: plain words, no config talk
+        _, _, body = self.req("GET", "/api/kiwix/status")
+        st = json.loads(body)
+        self.assertEqual(st["state"], "missing-reader")
+        self.assertIn("still being installed", st["message"])
+        self.assertNotIn("config", st["message"])
+        code, h, page = self.req("GET", "/wiki/")
+        self.assertEqual(code, 503)
+        self.assertIn(b"still being installed", page)
+        self.assertIn(b"/api/kiwix/start", page)          # the page retries by itself
+        # the library agent installs the reader and the first books: picked up on the next request
+        self.write("Library/kiwix-tools/kiwix-serve.exe", b"MZ")
+        self.write("Library/zim/first.zim", b"ZIM")
+        self.write("Library/library.xml", '<library><book id="1" path="zim\\first.zim" title="First"/></library>')
+        _, _, body = self.req("GET", "/api/kiwix/status")
+        self.assertEqual(json.loads(body)["state"], "stopped")
+        _, _, body = self.req("GET", "/api/manifest")
+        self.assertEqual([z["name"] for z in json.loads(body)["zims"]], ["first"])
+        # a second book added to library.xml appears too
+        self.write("Library/zim/second.zim", b"ZIM")
+        self.write("Library/library.xml", '<library><book id="1" path="zim\\first.zim"/><book id="2" path="zim\\second.zim"/></library>')
+        _, _, body = self.req("GET", "/api/manifest")
+        self.assertEqual([z["name"] for z in json.loads(body)["zims"]], ["first", "second"])
+
+    def test_map_pack_appears_while_running(self):
+        lib = os.path.join(self.tmp, "Library")
+        os.makedirs(os.path.join(lib, "maps"))
+        self.set_config(library_root=lib, maps_note="Texas is being built now.")
+        self.assertEqual(json.loads(self.req("GET", "/api/packs")[2]), [])
+        self.assertEqual(json.loads(self.req("GET", "/api/setup/status")[2])["mapsNote"], "Texas is being built now.")
+        d = os.path.join(lib, "maps", "packs", "texas")
+        os.makedirs(d)
+        with open(os.path.join(d, "basemap.pmtiles"), "wb") as f:
+            f.write(b"PMTiles\x03" + b"\0" * 200)
+        with open(os.path.join(d, "pack.json"), "w") as f:
+            json.dump({"slug": "texas", "name": "Texas", "parts": {"basemap": {"file": "basemap.pmtiles"}}}, f)
+        self.assertEqual([p["slug"] for p in json.loads(self.req("GET", "/api/packs")[2])], ["texas"])
+        code, _, body = self.req("GET", "/packs/texas/basemap.pmtiles", headers={"Range": "bytes=0-7"})
+        self.assertEqual((code, body), (206, b"PMTiles\x03"))
+        with open(os.path.join(lib, "maps", "overview.pmtiles"), "wb") as f:
+            f.write(b"x")
+        self.assertEqual(json.loads(self.req("GET", "/api/manifest")[2])["maps"], ["overview.pmtiles"])
 
 
 if __name__ == "__main__":

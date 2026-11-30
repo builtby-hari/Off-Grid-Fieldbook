@@ -35,6 +35,35 @@
   setTimeout(onRoute, 0);
   setTimeout(fixTitle, 1500);
 
+  // ---------- 2b. say "this PC", not "this Mac" ----------
+  // The screens are shared with the Mac app, so their wording stays as it is in app/web and is adjusted
+  // here, in the shell and in every screen frame (never inside wiki articles, which are not ours).
+  const WORDS = [[/\bthis Mac\b/g, "this PC"], [/\bthe Mac\b/g, "the PC"], [/\byour Mac\b/g, "your PC"], [/\bon a Mac\b/g, "on a PC"],
+    [/\(Command K\)/g, "(Ctrl K)"], [/Open this inside the Off-Grid Fieldbook app to read the library\./g, "The library reader is starting…"],
+    [/Quit and reopen the app\./g, "Close the Fieldbook window and start Fieldbook again."],
+    [/Quit the app and open it again\./g, "Close the Fieldbook window and start Fieldbook again."]];
+  const fixNode = n => { const o = n.nodeValue; let t = o; for (const [re, s] of WORDS) t = t.replace(re, s); if (t !== o) n.nodeValue = t; };
+  const watchFrame = f => { const go = () => { try { fixText(f.contentDocument); } catch {} }; f.addEventListener("load", go); go(); };
+  function fixText(doc) {
+    if (!doc || !doc.body || doc.__ogPC) return;
+    if (/^\/(wiki|content|skin|viewer|search|catalog|raw)/.test(doc.location ? doc.location.pathname : "")) return;
+    doc.__ogPC = true;
+    const walk = root => { const w = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT); let n; while ((n = w.nextNode())) fixNode(n); };
+    walk(doc.body);
+    doc.querySelectorAll("iframe").forEach(watchFrame);
+    for (const a of doc.querySelectorAll("[placeholder],[aria-label],[title]")) for (const k of ["placeholder", "aria-label", "title"]) {
+      const v = a.getAttribute(k); if (v && /Mac|Command K/.test(v)) { let t = v; for (const [re, s] of WORDS) t = t.replace(re, s); a.setAttribute(k, t); }
+    }
+    new MutationObserver(ms => ms.forEach(m => {
+      if (m.type === "characterData") return fixNode(m.target);
+      m.addedNodes.forEach(n => {
+        if (n.nodeType === 3) fixNode(n);
+        else if (n.nodeType === 1) { walk(n); (n.tagName === "IFRAME" ? [n] : [...n.querySelectorAll("iframe")]).forEach(watchFrame); }
+      });
+    })).observe(doc.body, { childList: true, subtree: true, characterData: true });
+  }
+  fixText(document);
+
   // ---------- 3. what the Mac window does natively ----------
   if (!window.webkit) window.webkit = { messageHandlers: { offgrid: { postMessage(msg) {
     msg = msg || {};

@@ -67,7 +67,7 @@ async function ask() {
         if (m.type === "status") $("#status").textContent = m.text;
         else if (m.type === "sources") { showSources(m.sources); if (!m.sources.length) $("#status").textContent = m.library === "running" ? "Nothing in the library matched. The answer will come from the model alone." : "The library is not available. The answer will come from the model alone."; }
         else if (m.type === "token") { text += m.text; if (Date.now() - lastDraw > 120) { render(text); lastDraw = Date.now(); } }
-        else if (m.type === "error") { $("#status").textContent = m.text; }
+        else if (m.type === "error") { $("#status").textContent = m.text; if (!text) $("#answer").replaceChildren(el("p", {}, m.text + (sources.length ? " The library articles below still open." : ""))); }
         else if (m.type === "done") $("#status").textContent = sources.length ? "Done. Open a source to check the answer." : "Done. This answer is not from the library: treat it with care.";
       }
     }
